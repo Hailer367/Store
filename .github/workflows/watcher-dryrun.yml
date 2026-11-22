@@ -29,11 +29,15 @@
 # Secrets (Store → Settings → Secrets and variables → Actions):
 #   GIT_TOKEN                 read access to Hailer367/ICU (Contents:Read)
 #   ALCHEMY_API_KEY           key → endpoints derived (like start.sh).
-#                             REQUIRED unless BASE_WS_URL + BASE_HTTP_URL set.
+#                             REQUIRED for paper and live, and it then takes
+#                             precedence over the free pair when both are set.
+#                             dry-run only: may be replaced by the pair below.
 #   BASE_WS_URL / BASE_HTTP_URL  optional free-endpoint pair (publicnode);
-#                             set BOTH or NEITHER. For LIVE mode a fast,
-#                             reliable RPC matters; publicnode is acceptable
-#                             at the current fee floor but Alchemy is better.
+#                             set BOTH or NEITHER. Honoured ONLY in dry-run:
+#                             trading modes never run on a free RPC, because a
+#                             low eth_call gas ceiling, a request quota and
+#                             missing archive reads are tolerable when nothing
+#                             is broadcast and not when a trade is on the line.
 #   RYO_TELEGRAM_BOT_TOKEN / RYO_TELEGRAM_CHAT_ID   notifications + control
 #   TELEGRAM_ADMIN_USER_IDS   optional (blank = any chat member)
 #   SUPABASE_URL / SUPABASE_KEY / SUPABASE_PREFIX   Log-Mode DB (dry-run only)
@@ -162,7 +166,14 @@ jobs:
           fi
           echo "LOG_MODE=$LOG_MODE" >> "$GITHUB_ENV"
           echo "RYO_LOG_MODE=$LOG_MODE" >> "$GITHUB_ENV"
-          if [ -n "${BASE_WS_URL:-}" ] || [ -n "${BASE_HTTP_URL:-}" ]; then
+          if [ "$MODE" != "dry-run" ]; then
+            # Trading modes are Alchemy-only. The free pair may sit in the
+            # secrets and is deliberately ignored here rather than honoured.
+            if [ -z "${ALCHEMY_API_KEY:-}" ]; then
+              echo "::error::$MODE requires ALCHEMY_API_KEY; BASE_WS_URL/BASE_HTTP_URL are not accepted for trading modes"; exit 1
+            fi
+            echo "endpoint policy: $MODE is pinned to Alchemy (free-pair secrets ignored if present)"
+          elif [ -n "${BASE_WS_URL:-}" ] || [ -n "${BASE_HTTP_URL:-}" ]; then
             if [ -z "${BASE_WS_URL:-}" ] || [ -z "${BASE_HTTP_URL:-}" ]; then
               echo "::error::BASE_WS_URL and BASE_HTTP_URL must be set together"; exit 1
             fi
@@ -180,7 +191,11 @@ jobs:
           set -uo pipefail
           # exit 124 = timeout fired = the segment ran its FULL length: success.
           set +e
-          if [ -n "${BASE_WS_URL:-}" ]; then
+          if [ "$MODE" != "dry-run" ]; then
+            export RYO_WS_RPC="wss://base-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY}"
+            export RYO_HTTP_RPC="https://base-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY}"
+            echo "endpoint: Alchemy (mandatory for ${MODE}; free pair ignored)"
+          elif [ -n "${BASE_WS_URL:-}" ]; then
             export RYO_WS_RPC="$BASE_WS_URL"
             export RYO_HTTP_RPC="$BASE_HTTP_URL"
             echo "endpoint: custom (free provider — zero Alchemy CU)"
