@@ -1,0 +1,176 @@
+# RyoArmed — armed-order engine on GitHub-hosted runners (dry-run / paper / live).
+#
+# Drives the ryo-armed binary (depends on the ryo-watch library, both in
+# Hailer367/ICU). Same shape as watcher-dryrun.yml: clone → build → run
+# one segment → optional relay chain.
+#
+# Secrets (Store → Settings → Secrets and variables → Actions):
+#   GIT_TOKEN                 read access to Hailer367/ICU (Contents:Read)
+#   ALCHEMY_API_KEY           key → endpoints derived (REQUIRED for all modes)
+#   RYO_TELEGRAM_BOT_TOKEN / RYO_TELEGRAM_CHAT_ID   notifications
+#   RYO_OPERATOR_PRIVATE_KEY  REQUIRED for paper/live; ignored in dry-run
+#   RYO_OWNER_PRIVATE_KEY     optional; enables owner Telegram commands
+#
+# Variables: WATCH_SECONDS (default 21000), SEGMENTS (default 0)
+
+name: RyoArmed — armed orders (dry-run / paper / live)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Trading mode (dry-run = sign only, no submit; paper = sign + log; live = submit to sequencer)"
+        required: false
+        type: choice
+        default: "dry-run"
+        options: [dry-run, paper, live]
+      watch_seconds:
+        description: "Segment length in seconds; default 5 h 50 min"
+        required: false
+        default: "21000"
+      segments:
+        description: "Extra segments to chain after this one (same mode; 0 = one-shot)"
+        required: false
+        default: "0"
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: ryo-armed-program
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      MODE: ${{ inputs.mode || vars.WATCH_MODE || 'dry-run' }}
+      WATCH_SECONDS: ${{ inputs.watch_seconds || vars.WATCH_SECONDS || '21000' }}
+      SEGMENTS: ${{ inputs.segments || vars.SEGMENTS || '0' }}
+      RYO_MANIFEST: deployments/8453.json
+      ALCHEMY_API_KEY: ${{ secrets.ALCHEMY_API_KEY }}
+      # RyoArmed config (defaults are set in code; override here if needed)
+      RYO_ARMED_MIN_EXPECTED_USD: "0.25"
+      RYO_ARMED_MIN_PROFIT_USD: "0.10"
+      RYO_ARMED_RUNGS: "4"
+      RYO_ARMED_TIP_SHARE_BPS: "7000"
+      RYO_ARMED_GAS_LIMIT: "650000"
+      RYO_ARMED_MAX_LANES: "1"
+      RYO_ARMED_ANCHOR_BAND_BPS: "1"
+      RYO_ARMED_EXPIRY_BLOCKS: "100"
+      RYO_TELEGRAM_BOT_TOKEN: ${{ secrets.RYO_TELEGRAM_BOT_TOKEN }}
+      RYO_TELEGRAM_CHAT_ID: ${{ secrets.RYO_TELEGRAM_CHAT_ID }}
+      RYO_OPERATOR_PRIVATE_KEY: ${{ secrets.RYO_OPERATOR_PRIVATE_KEY }}
+      CLONE_REPO: Hailer367/ICU
+      RELAY_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Fetch the source (REST tarball of the pinned repo)
+        run: |
+          set -euo pipefail
+          curl -sSL -H "Authorization: Bearer $GIT_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${CLONE_REPO}/tarball/main" -o /tmp/src.tgz
+          mkdir -p "$RUNNER_TEMP/repo"
+          tar -xzf /tmp/src.tgz --strip-components=1 -C "$RUNNER_TEMP/repo"
+          rm -f /tmp/src.tgz
+          test -f "$RUNNER_TEMP/repo/RyoArmed/Cargo.toml"
+          echo "source tree ready"
+        env:
+          GIT_TOKEN: ${{ secrets.GIT_TOKEN }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ runner.temp }}/repo/RyoArmed
+
+      - name: Build RyoArmed (release)
+        working-directory: ${{ runner.temp }}/repo/RyoArmed
+        run: cargo build --release
+
+      - name: Preflight — mode, manifest, keys
+        working-directory: ${{ runner.temp }}/repo/RyoArmed
+        run: |
+          set -euo pipefail
+          case "$MODE" in dry-run|paper|live) ;; *) echo "::error::invalid mode '$MODE'"; exit 1;; esac
+          if [ -z "${ALCHEMY_API_KEY:-}" ]; then
+            echo "::error::ALCHEMY_API_KEY is required for all modes"; exit 1
+          fi
+          test -f "$RYO_MANIFEST" || { echo "::error::$RYO_MANIFEST missing"; exit 1; }
+          if [ "$MODE" != "dry-run" ] && [ -z "${RYO_OPERATOR_PRIVATE_KEY:-}" ]; then
+            echo "::error::$MODE needs RYO_OPERATOR_PRIVATE_KEY"; exit 1
+          fi
+          # Write the operator key to a chmod-600 file (never on a command line)
+          if [ -n "${RYO_OPERATOR_PRIVATE_KEY:-}" ]; then
+            printf '%s\n' "$RYO_OPERATOR_PRIVATE_KEY" > "$RUNNER_TEMP/lane.key"
+            chmod 600 "$RUNNER_TEMP/lane.key"
+          fi
+          case "$WATCH_SECONDS" in (*[!0-9]*|'') echo "::error::WATCH_SECONDS must be a number"; exit 1;; esac
+          case "$SEGMENTS" in (*[!0-9]*|'') echo "::error::segments must be a number"; exit 1;; esac
+          ./target/release/ryo-armed --help >/dev/null
+          echo "preflight OK: mode=$MODE"
+
+      - name: Run one segment (chosen mode)
+        working-directory: ${{ runner.temp }}/repo/RyoArmed
+        run: |
+          set -uo pipefail
+          export RYO_WS_RPC="wss://base-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY}"
+          export RYO_HTTP_RPC="https://base-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY}"
+          LIVE_FLAG=""
+          if [ "$MODE" = "live" ]; then LIVE_FLAG="--live"; fi
+          KEY_FILE=""
+          if [ -n "${RYO_OPERATOR_PRIVATE_KEY:-}" ]; then
+            KEY_FILE="--key-file $RUNNER_TEMP/lane.key"
+          fi
+          set +e
+          timeout -s TERM --kill-after 90 "${WATCH_SECONDS}" \
+            ./target/release/ryo-armed run \
+              --http-rpc "$RYO_HTTP_RPC" --ws-rpc "$RYO_WS_RPC" \
+              --manifest "$RYO_MANIFEST" \
+              --source logs \
+              $LIVE_FLAG $KEY_FILE \
+            2>&1 | tee "$RUNNER_TEMP/armed.log"
+          ec=${PIPESTATUS[0]}
+          if [ "$ec" -eq 124 ]; then ec=0; fi
+          echo "WATCH_EXIT=$ec" >> "$GITHUB_ENV"
+          exit "$ec"
+
+      - name: Relay — start the next segment now (opt-in chain)
+        if: always() && env.SEGMENTS != '0'
+        run: |
+          set -euo pipefail
+          if [ "${WATCH_EXIT:-1}" -ne 0 ]; then
+            echo "ryo-armed exited with ${WATCH_EXIT:-<unset>}; not relaying"
+            exit 0
+          fi
+          NEXT=$(( SEGMENTS - 1 ))
+          if [ "$NEXT" -lt 0 ]; then NEXT=0; fi
+          echo "relay: dispatching next ${MODE} segment (remaining after it: ${NEXT})"
+          printf '{"ref":"%s","inputs":{"mode":"%s","watch_seconds":"%s","segments":"%s"}}' \
+            "$REF" "$MODE" "$WATCH_SECONDS" "$NEXT" \
+            | gh api "repos/${RELAY_REPO}/actions/workflows/ryo-armed.yml/dispatches" --input -
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF: ${{ github.ref_name }}
+
+      - name: Upload segment log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ryo-armed-segment-${{ github.run_number }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/armed.log
+          if-no-files-found: warn
+
+      - name: Summary (no secrets, ever)
+        if: always()
+        run: |
+          {
+            echo "## RyoArmed segment #${{ github.run_number }} — mode \`${MODE}\`"
+            echo ""
+            grep -aoE 'armed|parked|fired|settled|expired|refused' "$RUNNER_TEMP/armed.log" | sort | uniq -c | sed 's/^/- /' || true
+            echo "- relay: segments remaining was \`${SEGMENTS}\`; chain keeps mode \`${MODE}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
