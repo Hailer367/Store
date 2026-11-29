@@ -49,7 +49,7 @@ jobs:
       MODE: ${{ inputs.mode || vars.WATCH_MODE || 'dry-run' }}
       WATCH_SECONDS: ${{ inputs.watch_seconds || vars.WATCH_SECONDS || '21000' }}
       SEGMENTS: ${{ inputs.segments || vars.SEGMENTS || '0' }}
-      RYO_MANIFEST: deployments/8453.json
+      RYO_MANIFEST: ../Watcher/deployments/8453.json
       ALCHEMY_API_KEY: ${{ secrets.ALCHEMY_API_KEY }}
       # RyoArmed config (defaults are set in code; override here if needed)
       RYO_ARMED_MIN_EXPECTED_USD: "0.25"
@@ -100,7 +100,7 @@ jobs:
           if [ -z "${ALCHEMY_API_KEY:-}" ]; then
             echo "::error::ALCHEMY_API_KEY is required for all modes"; exit 1
           fi
-          test -f "$RYO_MANIFEST" || { echo "::error::$RYO_MANIFEST missing"; exit 1; }
+          test -f "$RYO_MANIFEST" || { echo "::error::$RYO_MANIFEST missing (Watcher/deployments/8453.json must be committed)"; exit 1; }
           if [ "$MODE" != "dry-run" ] && [ -z "${RYO_OPERATOR_PRIVATE_KEY:-}" ]; then
             echo "::error::$MODE needs RYO_OPERATOR_PRIVATE_KEY"; exit 1
           fi
