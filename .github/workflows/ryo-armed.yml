@@ -54,8 +54,8 @@ jobs:
       # RyoArmed config (defaults are set in code; override here if needed)
       RYO_ARMED_MIN_EXPECTED_USD: "0.25"
       RYO_ARMED_MIN_PROFIT_USD: "0.10"
-      RYO_ARMED_RUNGS: "4"
-      RYO_ARMED_TIP_SHARE_BPS: "7000"
+      RYO_ARMED_RUNGS: "1"
+      RYO_ARMED_TIP_SHARE_BPS: "3000"
       RYO_ARMED_GAS_LIMIT: "650000"
       RYO_ARMED_MAX_LANES: "1"
       RYO_ARMED_ANCHOR_BAND_BPS: "1"
@@ -174,3 +174,4 @@ jobs:
             grep -aoE 'armed|parked|fired|settled|expired|refused' "$RUNNER_TEMP/armed.log" | sort | uniq -c | sed 's/^/- /' || true
             echo "- relay: segments remaining was \`${SEGMENTS}\`; chain keeps mode \`${MODE}\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
