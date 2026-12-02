@@ -132,6 +132,7 @@ jobs:
               --http-rpc "$RYO_HTTP_RPC" --ws-rpc "$RYO_WS_RPC" \
               --manifest "$RYO_MANIFEST" \
               --source logs \
+              --assets "USDC,WETH,cbBTC" \
               $LIVE_FLAG $KEY_FILE \
             2>&1 | tee "$RUNNER_TEMP/armed.log"
           ec=${PIPESTATUS[0]}
@@ -174,4 +175,3 @@ jobs:
             grep -aoE 'armed|parked|fired|settled|expired|refused' "$RUNNER_TEMP/armed.log" | sort | uniq -c | sed 's/^/- /' || true
             echo "- relay: segments remaining was \`${SEGMENTS}\`; chain keeps mode \`${MODE}\`"
           } >> "$GITHUB_STEP_SUMMARY"
-
