@@ -1,14 +1,20 @@
 # Watcher — the full bot on GitHub-hosted runners (dry-run / paper / live).
 #
-# The watcher CODE repo is pinned: this workflow always clones
-# Hailer367/ICU main and builds it. This file lives in Hailer367/Store
-# (the runtime home) with an identical copy kept in ICU for provenance.
+# The watcher CODE repo is pinned: this workflow clones Hailer367/ICU at
+# ICU_REF and builds it. This file lives in Hailer367/Store (the runtime home)
+# with an identical copy kept in ICU for provenance.
 #
 # Since §0at the watcher runs against the DEPLOYED RyoCore on Base mainnet
 # (deployments/8453.json, committed): dry-run reads and simulates through
 # the real contract, paper signs real transactions without broadcasting,
 # live broadcasts them. Nothing here is dry-run-specific any more; dry-run
 # is only the DEFAULT mode.
+#
+# Endpoints: public Base nodes only, fronted by the vendored eRPC proxy
+# (ops/erpc). eRPC spreads HTTP + WS traffic over publicnode and tenderly,
+# retries failed reads, and proxies eth_subscribe so a dropped public socket
+# is recovered behind the bot's back. There is NO Alchemy dependency in any
+# mode. The proxy never caches nonce/head/latest reads.
 #
 # GitHub-hosted jobs die at 6 hours: each run is one segment, segments are
 # stitched by timestamp in the database (Log-Mode) or just chained (paper/
@@ -28,26 +34,15 @@
 #
 # Secrets (Store → Settings → Secrets and variables → Actions):
 #   GIT_TOKEN                 read access to Hailer367/ICU (Contents:Read)
-#   ALCHEMY_API_KEY           key → endpoints derived (like start.sh).
-#                             REQUIRED for paper and live, and it then takes
-#                             precedence over the free pair when both are set.
-#                             dry-run only: may be replaced by the pair below.
-#   BASE_WS_URL / BASE_HTTP_URL  optional free-endpoint pair (publicnode);
-#                             set BOTH or NEITHER. Honoured ONLY in dry-run:
-#                             trading modes never run on a free RPC, because a
-#                             low eth_call gas ceiling, a request quota and
-#                             missing archive reads are tolerable when nothing
-#                             is broadcast and not when a trade is on the line.
 #   RYO_TELEGRAM_BOT_TOKEN / RYO_TELEGRAM_CHAT_ID   notifications + control
 #   TELEGRAM_ADMIN_USER_IDS   optional (blank = any chat member)
 #   SUPABASE_URL / SUPABASE_KEY / SUPABASE_PREFIX   Log-Mode DB (dry-run only)
 #   RYO_OPERATOR_PRIVATE_KEY  REQUIRED for paper/live; ignored in dry-run
 #   RYO_OWNER_PRIVATE_KEY     optional; enables owner Telegram commands
 #
-# Variables: WATCH_SECONDS (default 21000), SEGMENTS (default 0),
-# WATCH_HEADS ("0"/"1" override; default: OFF for dry-run — the Alchemy CU
-# shape of §0ai — ON for paper/live: socket pin + head-gap detection are
-# worth it when trades are real).
+# Variables: WATCH_SECONDS (default 19800), SEGMENTS (default 0),
+# WATCH_HEADS ("0"/"1" override; default: OFF for dry-run, ON for paper/live),
+# ICU_REF (default hardening/public-node-p0p1 — set it to main once merged).
 #
 # Scheduling: NO cron. Every segment starts from an explicit
 # workflow_dispatch (choose the mode there) or the relay of a chain.
@@ -69,13 +64,17 @@ on:
         type: boolean
         default: true
       watch_seconds:
-        description: "Segment length in seconds; default 5 h 50 min"
+        description: "Segment length in seconds; default 5 h 30 min (leaves build headroom)"
         required: false
-        default: "21000"
+        default: "19800"
       segments:
         description: "Extra segments to chain after this one (same mode; 0 = one-shot)"
         required: false
         default: "0"
+      icu_ref:
+        description: "ICU git ref to build (branch, tag, or SHA); blank = variable/default"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -92,24 +91,22 @@ jobs:
     env:
       MODE: ${{ inputs.mode || vars.WATCH_MODE || 'dry-run' }}
       LOG_MODE_IN: ${{ inputs.log_mode }}
-      WATCH_SECONDS: ${{ inputs.watch_seconds || vars.WATCH_SECONDS || '21000' }}
+      WATCH_SECONDS: ${{ inputs.watch_seconds || vars.WATCH_SECONDS || '19800' }}
       SEGMENTS: ${{ inputs.segments || vars.SEGMENTS || '0' }}
       WATCH_HEADS: ${{ vars.WATCH_HEADS }}
+      ICU_REF: ${{ inputs.icu_ref || vars.ICU_REF || 'hardening/public-node-p0p1' }}
       # start.sh's production shape minus the local-sim fallback: the
       # deployed-core path (§0at).
       RYO_SOURCE: logs
       RYO_METRICS_EVERY: "1000"
       RYO_ALL_LOGS: "0"
       RYO_MANIFEST: deployments/8453.json
-      BASE_WS_URL: ${{ secrets.BASE_WS_URL }}
-      BASE_HTTP_URL: ${{ secrets.BASE_HTTP_URL }}
       RYO_TELEGRAM_BOT_TOKEN: ${{ secrets.RYO_TELEGRAM_BOT_TOKEN }}
       RYO_TELEGRAM_CHAT_ID: ${{ secrets.RYO_TELEGRAM_CHAT_ID }}
       RYO_TELEGRAM_ADMIN_USER_IDS: ${{ secrets.TELEGRAM_ADMIN_USER_IDS }}
       RYO_SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       RYO_SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
       RYO_SUPABASE_PREFIX: ${{ secrets.SUPABASE_PREFIX || 'ryo_' }}
-      ALCHEMY_API_KEY: ${{ secrets.ALCHEMY_API_KEY }}
       # Keys enter the environment ONLY as secret references — never on a
       # command line, never in a file, never echoed.
       RYO_OPERATOR_PRIVATE_KEY: ${{ secrets.RYO_OPERATOR_PRIVATE_KEY }}
@@ -121,15 +118,29 @@ jobs:
       - name: Fetch the watcher source (REST tarball of the pinned repo)
         run: |
           set -euo pipefail
-          curl -sSL -H "Authorization: Bearer $GIT_TOKEN" -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${CLONE_REPO}/tarball/main" -o /tmp/src.tgz
+          curl -fsSL -H "Authorization: Bearer $GIT_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${CLONE_REPO}/tarball/${ICU_REF}" -o /tmp/src.tgz
           mkdir -p "$RUNNER_TEMP/repo"
           tar -xzf /tmp/src.tgz --strip-components=1 -C "$RUNNER_TEMP/repo"
           rm -f /tmp/src.tgz
           test -f "$RUNNER_TEMP/repo/Watcher/Cargo.toml"
-          echo "source tree ready"
+          test -f "$RUNNER_TEMP/repo/third_party/erpc/go.mod"
+          echo "source tree ready: ${CLONE_REPO}@${ICU_REF}"
         env:
           GIT_TOKEN: ${{ secrets.GIT_TOKEN }}
+
+      - name: Install Go (vendored eRPC build)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: ${{ runner.temp }}/repo/third_party/erpc/go.mod
+          cache-dependency-path: ${{ runner.temp }}/repo/third_party/erpc/go.sum
+
+      - name: Build eRPC proxy (vendored)
+        working-directory: ${{ runner.temp }}/repo
+        run: |
+          set -euo pipefail
+          go version
+          ops/erpc/build.sh
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -141,7 +152,7 @@ jobs:
 
       - name: Build the watcher (release)
         working-directory: ${{ runner.temp }}/repo/Watcher
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Preflight — mode, manifest, keys, endpoint (no network)
         working-directory: ${{ runner.temp }}/repo/Watcher
@@ -166,46 +177,26 @@ jobs:
           fi
           echo "LOG_MODE=$LOG_MODE" >> "$GITHUB_ENV"
           echo "RYO_LOG_MODE=$LOG_MODE" >> "$GITHUB_ENV"
-          if [ "$MODE" != "dry-run" ]; then
-            # Trading modes are Alchemy-only. The free pair may sit in the
-            # secrets and is deliberately ignored here rather than honoured.
-            if [ -z "${ALCHEMY_API_KEY:-}" ]; then
-              echo "::error::$MODE requires ALCHEMY_API_KEY; BASE_WS_URL/BASE_HTTP_URL are not accepted for trading modes"; exit 1
-            fi
-            echo "endpoint policy: $MODE is pinned to Alchemy (free-pair secrets ignored if present)"
-          elif [ -n "${BASE_WS_URL:-}" ] || [ -n "${BASE_HTTP_URL:-}" ]; then
-            if [ -z "${BASE_WS_URL:-}" ] || [ -z "${BASE_HTTP_URL:-}" ]; then
-              echo "::error::BASE_WS_URL and BASE_HTTP_URL must be set together"; exit 1
-            fi
-          elif [ -z "${ALCHEMY_API_KEY:-}" ]; then
-            echo "::error::no endpoint: set ALCHEMY_API_KEY or BASE_WS_URL + BASE_HTTP_URL"; exit 1
-          fi
+          # Endpoints: always the local eRPC proxy built above. It fronts
+          # publicnode + tenderly over HTTP and WS; no provider key is read.
+          test -x "$RUNNER_TEMP/repo/ops/bin/erpc" || { echo "::error::eRPC binary missing (build step failed)"; exit 1; }
+          echo "endpoint policy: public Base nodes via local eRPC (all modes; no Alchemy)"
           case "$WATCH_SECONDS" in (*[!0-9]*|'') echo "::error::WATCH_SECONDS must be a number"; exit 1;; esac
           case "$SEGMENTS" in (*[!0-9]*|'') echo "::error::segments must be a number"; exit 1;; esac
           ./target/release/ryo-watch --help >/dev/null
-          echo "preflight OK: mode=$MODE log_mode=$LOG_MODE"
+          echo "preflight OK: mode=$MODE log_mode=$LOG_MODE ref=$ICU_REF"
 
-      - name: Run one segment (chosen mode)
+      - name: Run one segment through eRPC (chosen mode)
         working-directory: ${{ runner.temp }}/repo/Watcher
+        env:
+          ERPC_LOG: ${{ runner.temp }}/erpc.log
         run: |
           set -uo pipefail
-          # exit 124 = timeout fired = the segment ran its FULL length: success.
-          set +e
-          if [ "$MODE" != "dry-run" ]; then
-            export RYO_WS_RPC="wss://base-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY}"
-            export RYO_HTTP_RPC="https://base-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY}"
-            echo "endpoint: Alchemy (mandatory for ${MODE}; free pair ignored)"
-          elif [ -n "${BASE_WS_URL:-}" ]; then
-            export RYO_WS_RPC="$BASE_WS_URL"
-            export RYO_HTTP_RPC="$BASE_HTTP_URL"
-            echo "endpoint: custom (free provider — zero Alchemy CU)"
-          else
-            export RYO_WS_RPC="wss://base-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY}"
-            export RYO_HTTP_RPC="https://base-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY}"
-            echo "endpoint: Alchemy (derived from key)"
-          fi
+          # Drop any ambient endpoint override so with-erpc always points the
+          # bot at the local proxy (publicnode + tenderly).
+          unset RYO_HTTP_RPC RYO_WS_RPC
           # Heads: ON for trading modes (socket pin, head-gap rescue);
-          # OFF for dry-run by default (the ~1.4 M CU/h metronome, §0ai).
+          # OFF for dry-run by default (the polling metronome).
           if [ "$MODE" = "dry-run" ]; then
             if [ "${WATCH_HEADS:-}" = "1" ]; then RYO_NO_HEADS=0; else RYO_NO_HEADS=1; fi
           else
@@ -213,13 +204,15 @@ jobs:
           fi
           export RYO_NO_HEADS
           echo "mode: ${MODE} | heads: $([ "$RYO_NO_HEADS" = "1" ] && echo OFF || echo ON) | log-mode: ${RYO_LOG_MODE} | core: ${RYO_MANIFEST}"
-          timeout -s TERM --kill-after 90 "${WATCH_SECONDS}" \
-            ./target/release/ryo-watch \
-              --ws-rpc "$RYO_WS_RPC" --http-rpc "$RYO_HTTP_RPC" \
-              --manifest "$RYO_MANIFEST" \
-              --mode "$MODE" \
-              --source logs \
-              watch --show-empty --metrics-every "${RYO_METRICS_EVERY}" \
+          # exit 124 = timeout fired = the segment ran its FULL length: success.
+          set +e
+          ../ops/erpc/with-erpc.sh \
+            timeout -s TERM --kill-after 90 "${WATCH_SECONDS}" \
+              ./target/release/ryo-watch \
+                --manifest "$RYO_MANIFEST" \
+                --mode "$MODE" \
+                --source logs \
+                watch --show-empty --metrics-every "${RYO_METRICS_EVERY}" \
             2>&1 | tee "$RUNNER_TEMP/watch.log"
           ec=${PIPESTATUS[0]}
           if [ "$ec" -eq 124 ]; then ec=0; fi
@@ -240,19 +233,21 @@ jobs:
           NEXT=$(( SEGMENTS - 1 ))
           if [ "$NEXT" -lt 0 ]; then NEXT=0; fi
           echo "relay: dispatching next ${MODE} segment (remaining after it: ${NEXT})"
-          printf '{"ref":"%s","inputs":{"mode":"%s","log_mode":"%s","watch_seconds":"%s","segments":"%s"}}' \
-            "$REF" "$MODE" "$LOG_MODE_IN" "$WATCH_SECONDS" "$NEXT" \
+          printf '{"ref":"%s","inputs":{"mode":"%s","log_mode":"%s","watch_seconds":"%s","segments":"%s","icu_ref":"%s"}}' \
+            "$REF" "$MODE" "$LOG_MODE_IN" "$WATCH_SECONDS" "$NEXT" "$ICU_REF" \
             | gh api "repos/${RELAY_REPO}/actions/workflows/watcher-dryrun.yml/dispatches" --input -
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REF: ${{ github.ref_name }}
 
-      - name: Upload segment log
+      - name: Upload segment log and eRPC log
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: watcher-segment-${{ github.run_number }}-${{ github.run_id }}
-          path: ${{ runner.temp }}/watch.log
+          path: |
+            ${{ runner.temp }}/watch.log
+            ${{ runner.temp }}/erpc.log
           if-no-files-found: warn
 
       - name: Summary (no secrets, ever)
@@ -261,7 +256,9 @@ jobs:
           {
             echo "## Watcher segment #${{ github.run_number }} — mode \`${MODE}\`"
             echo ""
+            echo "- ICU ref: \`${ICU_REF}\`"
             echo "- core: deployed RyoCore via \`deployments/8453.json\` (no local-sim path)"
+            echo "- endpoint: public Base nodes via local eRPC (no Alchemy)"
             echo "- exit handling: \`timeout -s TERM\` -> graceful drain (\`runs\` stop row on Log-Mode runs)"
             grep -o 'events=[0-9]* scans=[0-9]* skipped=[0-9]* failed=[0-9]*' "$RUNNER_TEMP/watch.log" | tail -1 | sed 's/^/- counters: `/' | sed 's/$/`/' || true
             grep -aoE 'opportunities=[0-9]+' "$RUNNER_TEMP/watch.log" | tail -1 | sed 's/^/- found: /' || true
