@@ -72,8 +72,6 @@ jobs:
       RYO_ARMED_EXPIRY_BLOCKS: "100"
       RYO_ARMED_MIN_COVERAGE_PCT: "80"
       RYO_ARMED_MIN_TIP_GWEI: "0.08"
-      RYO_ARMED_NONCE_FILE: ${{ runner.temp }}/ryo-armed-nonces.json
-      RYO_ARMED_TRACE_FILE: ${{ runner.temp }}/armed-trace.jsonl
       RYO_TELEGRAM_BOT_TOKEN: ${{ secrets.RYO_TELEGRAM_BOT_TOKEN }}
       RYO_TELEGRAM_CHAT_ID: ${{ secrets.RYO_TELEGRAM_CHAT_ID }}
       CLONE_REPO: Hailer367/ICU
@@ -159,6 +157,8 @@ jobs:
         working-directory: ${{ runner.temp }}/repo/RyoArmed
         env:
           ERPC_LOG: ${{ runner.temp }}/erpc.log
+          RYO_ARMED_NONCE_FILE: ${{ runner.temp }}/ryo-armed-nonces.json
+          RYO_ARMED_TRACE_FILE: ${{ runner.temp }}/armed-trace.jsonl
         run: |
           set -uo pipefail
           LIVE_FLAG=""
