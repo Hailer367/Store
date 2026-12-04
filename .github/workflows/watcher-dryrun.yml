@@ -16,10 +16,9 @@
 # is recovered behind the bot's back. There is NO Alchemy dependency in any
 # mode. The proxy never caches nonce/head/latest reads.
 #
-# GitHub-hosted jobs die at 6 hours: each run is one segment, segments are
-# stitched by timestamp in the database (Log-Mode) or just chained (paper/
-# live). Relay chaining: "segments" = N dispatches N more after this one
-# (same mode), 0 = one-shot.
+# GitHub-hosted jobs die at 6 hours: each run is one segment and relay
+# chaining dispatches the next one ("segments" = N more after this one, same
+# mode, 0 = one-shot).
 #
 # ⚠ OPERATIONAL RULES — read before arming:
 # 1. Run ONE armed instance at a time. Telegram getUpdates is polled: a
@@ -36,7 +35,6 @@
 #   GIT_TOKEN                 read access to Hailer367/ICU (Contents:Read)
 #   RYO_TELEGRAM_BOT_TOKEN / RYO_TELEGRAM_CHAT_ID   notifications + control
 #   TELEGRAM_ADMIN_USER_IDS   optional (blank = any chat member)
-#   SUPABASE_URL / SUPABASE_KEY / SUPABASE_PREFIX   Log-Mode DB (dry-run only)
 #   RYO_OPERATOR_PRIVATE_KEY  REQUIRED for paper/live; ignored in dry-run
 #   RYO_OWNER_PRIVATE_KEY     optional; enables owner Telegram commands
 #
@@ -58,11 +56,6 @@ on:
         type: choice
         default: "dry-run"
         options: [dry-run, paper, live]
-      log_mode:
-        description: "Log-Mode: record every decision to Supabase (dry-run only)"
-        required: false
-        type: boolean
-        default: true
       watch_seconds:
         description: "Segment length in seconds; default 5 h 30 min (leaves build headroom)"
         required: false
@@ -90,7 +83,6 @@ jobs:
     timeout-minutes: 360
     env:
       MODE: ${{ inputs.mode || vars.WATCH_MODE || 'dry-run' }}
-      LOG_MODE_IN: ${{ inputs.log_mode }}
       WATCH_SECONDS: ${{ inputs.watch_seconds || vars.WATCH_SECONDS || '19800' }}
       SEGMENTS: ${{ inputs.segments || vars.SEGMENTS || '0' }}
       WATCH_HEADS: ${{ vars.WATCH_HEADS }}
@@ -104,9 +96,6 @@ jobs:
       RYO_TELEGRAM_BOT_TOKEN: ${{ secrets.RYO_TELEGRAM_BOT_TOKEN }}
       RYO_TELEGRAM_CHAT_ID: ${{ secrets.RYO_TELEGRAM_CHAT_ID }}
       RYO_TELEGRAM_ADMIN_USER_IDS: ${{ secrets.TELEGRAM_ADMIN_USER_IDS }}
-      RYO_SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-      RYO_SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-      RYO_SUPABASE_PREFIX: ${{ secrets.SUPABASE_PREFIX || 'ryo_' }}
       # Keys enter the environment ONLY as secret references — never on a
       # command line, never in a file, never echoed.
       RYO_OPERATOR_PRIVATE_KEY: ${{ secrets.RYO_OPERATOR_PRIVATE_KEY }}
@@ -167,16 +156,8 @@ jobs:
           if [ "$MODE" != "dry-run" ] && [ -z "${RYO_OPERATOR_PRIVATE_KEY:-}" ]; then
             echo "::error::$MODE needs the RYO_OPERATOR_PRIVATE_KEY secret (the owner key can never trade — by construction)"; exit 1
           fi
-          # Log-Mode: dry-run feature (the binary refuses it otherwise).
-          LOG_MODE=0
-          if [ "$MODE" = "dry-run" ] && { [ "$LOG_MODE_IN" = "true" ] || [ -z "$LOG_MODE_IN" ]; }; then
-            for v in RYO_SUPABASE_URL RYO_SUPABASE_KEY; do
-              if [ -z "${!v:-}" ]; then echo "::error::Log-Mode needs the $v secret"; exit 1; fi
-            done
-            LOG_MODE=1
-          fi
-          echo "LOG_MODE=$LOG_MODE" >> "$GITHUB_ENV"
-          echo "RYO_LOG_MODE=$LOG_MODE" >> "$GITHUB_ENV"
+          # Log-Mode / Supabase is intentionally not wired: RYO_LOG_MODE is
+          # never set, so the binary stays on its no-database path.
           # Endpoints: always the local eRPC proxy built above. It fronts
           # publicnode + tenderly over HTTP and WS; no provider key is read.
           test -x "$RUNNER_TEMP/repo/ops/bin/erpc" || { echo "::error::eRPC binary missing (build step failed)"; exit 1; }
@@ -184,7 +165,7 @@ jobs:
           case "$WATCH_SECONDS" in (*[!0-9]*|'') echo "::error::WATCH_SECONDS must be a number"; exit 1;; esac
           case "$SEGMENTS" in (*[!0-9]*|'') echo "::error::segments must be a number"; exit 1;; esac
           ./target/release/ryo-watch --help >/dev/null
-          echo "preflight OK: mode=$MODE log_mode=$LOG_MODE ref=$ICU_REF"
+          echo "preflight OK: mode=$MODE ref=$ICU_REF"
 
       - name: Run one segment through eRPC (chosen mode)
         working-directory: ${{ runner.temp }}/repo/Watcher
@@ -203,7 +184,7 @@ jobs:
             if [ "${WATCH_HEADS:-}" = "0" ]; then RYO_NO_HEADS=1; else RYO_NO_HEADS=0; fi
           fi
           export RYO_NO_HEADS
-          echo "mode: ${MODE} | heads: $([ "$RYO_NO_HEADS" = "1" ] && echo OFF || echo ON) | log-mode: ${RYO_LOG_MODE} | core: ${RYO_MANIFEST}"
+          echo "mode: ${MODE} | heads: $([ "$RYO_NO_HEADS" = "1" ] && echo OFF || echo ON) | core: ${RYO_MANIFEST}"
           # exit 124 = timeout fired = the segment ran its FULL length: success.
           set +e
           ../ops/erpc/with-erpc.sh \
@@ -233,8 +214,8 @@ jobs:
           NEXT=$(( SEGMENTS - 1 ))
           if [ "$NEXT" -lt 0 ]; then NEXT=0; fi
           echo "relay: dispatching next ${MODE} segment (remaining after it: ${NEXT})"
-          printf '{"ref":"%s","inputs":{"mode":"%s","log_mode":"%s","watch_seconds":"%s","segments":"%s","icu_ref":"%s"}}' \
-            "$REF" "$MODE" "$LOG_MODE_IN" "$WATCH_SECONDS" "$NEXT" "$ICU_REF" \
+          printf '{"ref":"%s","inputs":{"mode":"%s","watch_seconds":"%s","segments":"%s","icu_ref":"%s"}}' \
+            "$REF" "$MODE" "$WATCH_SECONDS" "$NEXT" "$ICU_REF" \
             | gh api "repos/${RELAY_REPO}/actions/workflows/watcher-dryrun.yml/dispatches" --input -
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -259,7 +240,7 @@ jobs:
             echo "- ICU ref: \`${ICU_REF}\`"
             echo "- core: deployed RyoCore via \`deployments/8453.json\` (no local-sim path)"
             echo "- endpoint: public Base nodes via local eRPC (no Alchemy)"
-            echo "- exit handling: \`timeout -s TERM\` -> graceful drain (\`runs\` stop row on Log-Mode runs)"
+            echo "- exit handling: \`timeout -s TERM\` -> graceful drain"
             grep -o 'events=[0-9]* scans=[0-9]* skipped=[0-9]* failed=[0-9]*' "$RUNNER_TEMP/watch.log" | tail -1 | sed 's/^/- counters: `/' | sed 's/$/`/' || true
             grep -aoE 'opportunities=[0-9]+' "$RUNNER_TEMP/watch.log" | tail -1 | sed 's/^/- found: /' || true
             grep -ao 'reason="[^"]*"' "$RUNNER_TEMP/watch.log" | tail -1 | sed 's/^/- stop: /' || true
