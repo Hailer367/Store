@@ -15,9 +15,11 @@
 #   ICU_REF (default hardening/public-node-p0p1 — set it to main once merged).
 #
 # The bot always talks to the vendored eRPC proxy (ops/erpc), which fronts
-# publicnode + tenderly over both HTTP and WS. Live mode is one-shot by design:
-# a relayed segment runs on a fresh runner and cannot inherit the persisted
-# nonce stream, so `live` refuses to chain.
+# publicnode + tenderly over both HTTP and WS. Segments may be chained in any
+# mode: the engine persists its nonce stream to RYO_ARMED_NONCE_FILE, this run
+# uploads it as `ryo-armed-nonce-<run_id>`, and the next segment restores it
+# before arming. A segment that cannot find the prior nonce artifact refuses
+# to relay, because reusing a parked nonce would replace an in-flight order.
 
 name: RyoArmed — armed orders (dry-run / live)
 
@@ -40,6 +42,10 @@ on:
         default: "0"
       icu_ref:
         description: "ICU git ref to build (branch, tag, or SHA); blank = variable/default"
+        required: false
+        default: ""
+      nonce_from_run:
+        description: "Internal: prior run id whose nonce artifact to restore (set by the relay)"
         required: false
         default: ""
 
@@ -72,12 +78,26 @@ jobs:
       RYO_ARMED_EXPIRY_BLOCKS: "100"
       RYO_ARMED_MIN_COVERAGE_PCT: "80"
       RYO_ARMED_MIN_TIP_GWEI: "0.08"
+      RYO_ARMED_FALLBACK_AFTER_BLOCKS: "0"
+      # The pinned Pancake pool sits at the head of the nearest-to-fire order
+      # and starves the single lane; the live runbook excludes it.
+      RYO_ARMED_EXCLUDE_POOLS: "0xC211e1f853A898Bd1302385CCdE55f33a8C4B3f3"
+      NONCE_FROM_RUN: ${{ inputs.nonce_from_run }}
       RYO_TELEGRAM_BOT_TOKEN: ${{ secrets.RYO_TELEGRAM_BOT_TOKEN }}
       RYO_TELEGRAM_CHAT_ID: ${{ secrets.RYO_TELEGRAM_CHAT_ID }}
       CLONE_REPO: Hailer367/ICU
       RELAY_REPO: ${{ github.repository }}
 
     steps:
+      - name: Prepare artifact paths
+        # Keep the always-upload step quiet even when preflight fails before the
+        # engine starts. The run step truncates these files through tee/redirect.
+        run: |
+          set -euo pipefail
+          : > "$RUNNER_TEMP/armed.log"
+          : > "$RUNNER_TEMP/erpc.log"
+          : > "$RUNNER_TEMP/armed-trace.jsonl"
+
       - name: Fetch the source (REST tarball of the pinned repo)
         run: |
           set -euo pipefail
@@ -93,10 +113,12 @@ jobs:
           GIT_TOKEN: ${{ secrets.GIT_TOKEN }}
 
       - name: Install Go (vendored eRPC build)
-        uses: actions/setup-go@v5
+        # The eRPC build is short; setup-go's module-cache restore warns on the
+        # ephemeral $RUNNER_TEMP workspace because GOMODCACHE does not exist yet.
+        uses: actions/setup-go@v7
         with:
           go-version-file: ${{ runner.temp }}/repo/third_party/erpc/go.mod
-          cache-dependency-path: ${{ runner.temp }}/repo/third_party/erpc/go.sum
+          cache: false
 
       - name: Build eRPC proxy (vendored)
         working-directory: ${{ runner.temp }}/repo
@@ -129,9 +151,12 @@ jobs:
             *) echo "::error::invalid mode '$MODE'"; exit 1 ;;
           esac
           echo "MODE=$MODE" >> "$GITHUB_ENV"
-          if [ "$MODE" = "live" ] && [ "$SEGMENTS" -gt 0 ]; then
-            echo "::error::live mode cannot chain segments: a fresh runner has no persisted nonce stream"; exit 1
+          # A chained segment must resume the exact nonce stream of the run it
+          # follows; the relay passes that run id and we restore its artifact.
+          if [ -n "$NONCE_FROM_RUN" ]; then
+            case "$NONCE_FROM_RUN" in (*[!0-9]*) echo "::error::nonce_from_run must be a numeric run id"; exit 1;; esac
           fi
+          echo "NONCE_FROM_RUN=$NONCE_FROM_RUN" >> "$GITHUB_ENV"
           test -f "$RYO_MANIFEST" || { echo "::error::$RYO_MANIFEST missing (Watcher/deployments/8453.json must be committed)"; exit 1; }
           case "$WATCH_SECONDS" in (*[!0-9]*|'') echo "::error::WATCH_SECONDS must be a number"; exit 1;; esac
           case "$SEGMENTS" in (*[!0-9]*|'') echo "::error::segments must be a number"; exit 1;; esac
@@ -152,6 +177,15 @@ jobs:
           chmod 600 "$RUNNER_TEMP/lane.key"
           ./target/release/ryo-armed --help >/dev/null
           echo "preflight OK: mode=$MODE ref=$ICU_REF watch=${WATCH_SECONDS}s"
+
+      - name: Restore the previous segment's nonce stream
+        if: env.NONCE_FROM_RUN != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ryo-armed-nonce-${{ env.NONCE_FROM_RUN }}
+          run-id: ${{ env.NONCE_FROM_RUN }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}
 
       - name: Run one segment through eRPC
         working-directory: ${{ runner.temp }}/repo/RyoArmed
@@ -180,23 +214,38 @@ jobs:
           echo "WATCH_EXIT=$ec" >> "$GITHUB_ENV"
           exit "$ec"
 
+      - name: Upload nonce stream for the next segment
+        # Must run before the relay: the next segment starts immediately and
+        # restores this artifact by run id.
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ryo-armed-nonce-${{ github.run_id }}
+          path: ${{ runner.temp }}/ryo-armed-nonces.json
+          if-no-files-found: warn
+          retention-days: 3
+
       - name: Relay — start the next segment now (opt-in chain)
-        if: always() && env.SEGMENTS != '0'
+        # success() gates the relay on the segment (and nonce upload) finishing
+        # cleanly. A failed upload would otherwise dispatch a segment that
+        # cannot resume the nonce stream.
+        if: success() && env.SEGMENTS != '0'
         run: |
           set -euo pipefail
-          if [ "${WATCH_EXIT:-1}" -ne 0 ]; then
-            echo "ryo-armed exited with ${WATCH_EXIT:-<unset>}; not relaying"
-            exit 0
-          fi
           NEXT=$(( SEGMENTS - 1 ))
           if [ "$NEXT" -lt 0 ]; then NEXT=0; fi
-          echo "relay: dispatching next ${MODE} segment (remaining after it: ${NEXT})"
-          printf '{"ref":"%s","inputs":{"mode":"%s","watch_seconds":"%s","segments":"%s","icu_ref":"%s"}}' \
-            "$REF" "$MODE" "$WATCH_SECONDS" "$NEXT" "$ICU_REF" \
+          if [ ! -f "$RUNNER_TEMP/ryo-armed-nonces.json" ]; then
+            echo "::error::nonce stream missing after a clean segment; refusing to chain (a fresh stream could replace an in-flight park)"
+            exit 1
+          fi
+          echo "relay: dispatching next ${MODE} segment (remaining after it: ${NEXT}, nonce_from_run: ${RUN_ID})"
+          printf '{"ref":"%s","inputs":{"mode":"%s","watch_seconds":"%s","segments":"%s","icu_ref":"%s","nonce_from_run":"%s"}}' \
+            "$REF" "$MODE" "$WATCH_SECONDS" "$NEXT" "$ICU_REF" "$RUN_ID" \
             | gh api "repos/${RELAY_REPO}/actions/workflows/ryo-armed.yml/dispatches" --input -
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REF: ${{ github.ref_name }}
+          RUN_ID: ${{ github.run_id }}
 
       - name: Compress trace
         if: always()
@@ -207,7 +256,7 @@ jobs:
 
       - name: Upload segment log, trace, and eRPC log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ryo-armed-segment-${{ github.run_number }}-${{ github.run_id }}
           path: |
