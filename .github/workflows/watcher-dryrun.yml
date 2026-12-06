@@ -40,7 +40,7 @@
 #
 # Variables: WATCH_SECONDS (default 19800), SEGMENTS (default 0),
 # WATCH_HEADS ("0"/"1" override; default: OFF for dry-run, ON for paper/live),
-# ICU_REF (default hardening/public-node-p0p1 — set it to main once merged).
+# ICU_REF (default RyoArmed — the live profile branch; set a tag/SHA to pin).
 #
 # Scheduling: NO cron. Every segment starts from an explicit
 # workflow_dispatch (choose the mode there) or the relay of a chain.
@@ -86,7 +86,7 @@ jobs:
       WATCH_SECONDS: ${{ inputs.watch_seconds || vars.WATCH_SECONDS || '19800' }}
       SEGMENTS: ${{ inputs.segments || vars.SEGMENTS || '0' }}
       WATCH_HEADS: ${{ vars.WATCH_HEADS }}
-      ICU_REF: ${{ inputs.icu_ref || vars.ICU_REF || 'hardening/public-node-p0p1' }}
+      ICU_REF: ${{ inputs.icu_ref || vars.ICU_REF || 'RyoArmed' }}
       # start.sh's production shape minus the local-sim fallback: the
       # deployed-core path (§0at).
       RYO_SOURCE: logs

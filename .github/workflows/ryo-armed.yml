@@ -12,7 +12,7 @@
 #   RYO_OWNER_PRIVATE_KEY     optional; enables owner Telegram commands
 #
 # Variables: WATCH_SECONDS (default 19800), SEGMENTS (default 0),
-#   ICU_REF (default hardening/public-node-p0p1 — set it to main once merged).
+#   ICU_REF (default RyoArmed — the live profile branch; set a tag/SHA to pin).
 #
 # The bot always talks to the vendored eRPC proxy (ops/erpc), which fronts
 # publicnode + tenderly over both HTTP and WS. Segments may be chained in any
@@ -65,7 +65,7 @@ jobs:
       MODE: ${{ inputs.mode || vars.WATCH_MODE || 'dry-run' }}
       WATCH_SECONDS: ${{ inputs.watch_seconds || vars.WATCH_SECONDS || '19800' }}
       SEGMENTS: ${{ inputs.segments || vars.SEGMENTS || '0' }}
-      ICU_REF: ${{ inputs.icu_ref || vars.ICU_REF || 'hardening/public-node-p0p1' }}
+      ICU_REF: ${{ inputs.icu_ref || vars.ICU_REF || 'RyoArmed' }}
       RYO_MANIFEST: ../Watcher/deployments/8453.json
       # RyoArmed config (defaults are set in code; override here if needed)
       RYO_ARMED_MIN_EXPECTED_USD: "0.25"
